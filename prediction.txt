@@ -1,0 +1,367 @@
+  if (!modal) {
+    sentSkill=seq;
+    sentAbility=cast;
+  }
+  return command;
+}
+
+import {createGame} from './engine.mjs';
+const timeAt = frame => Math.floor(frame*1000/30);
+// Replaying a corrected tick replaces its old prediction in the same slot.
+const poseSlots = 8;
+function recordPoses(s) {
+  if (s.online < 2) return;
+  s.poses[s.frame % poseSlots] = {frame:s.frame, players:s.game.remotePoses(account.id)};
+}
+
+function advance(s,command) {
+  const time=timeAt(command.frame);
+  for (const [id, frames] of s.peers) {
+    const peer = frames[command.frame];
+    if (peer) s.game.input(id, peer, time);
+  }
+  s.game.input(account.id,command,time);
+  s.game.tick(time);
+  s.frame=command.frame;
+  recordPoses(s);
+}
+// Copy before restore and replay mutate the checkpoint players and team totals.
+const playerFields = 'id fighter name team bot x y angle hp ammo score deaths dealt charge input lastInput abilityAt fireAt reloadAt lastHit revealUntil shield armor slow reflect phaseUntil phaseHits respawn echo nextThink strafe abilitySequence skillSequence castMove emptyReload'.split(' ');
+const shotFields = 'id owner x y dx dy speed range size damage skill color group'.split(' ');
+const effectFields = 'id kind x y born life scale owner source victim accent point damage tx ty dx dy length pulseIndex delay fired nextPulse slowRadius'.split(' ');
+function unpackGame(game) {
+  if (game?.format !== 1) return;
+  for (const [rows, fields] of [[game.players, playerFields], [game.shots, shotFields], [game.effects, effectFields]]) {
+    for (let i = 0; i < rows.length; i++) {
+      const values = rows[i];
+      if (!Array.isArray(values)) continue;
+      const row = {};
+      for (let j = 0; j < values.length; j++) row[fields[j]] = values[j];
+      rows[i] = row;
+    }
+  }
+  delete game.format;
+}
+
+function confirmedCombat(checkpoint) {
+  const players = new Map();
+  for (const p of checkpoint.players) {
+    players.set(p.id, {
+      score:p.score, deaths:p.deaths, hp:Math.ceil(p.hp),
+      respawn:p.respawn, x:p.x, y:p.y
+    });
+  }
+  return {
+    players,
+    points:checkpoint.points && {...checkpoint.points},
+    restartAt:checkpoint.restartAt,
+    winner:checkpoint.winner,
+    results:checkpoint.results
+  };
+}
+
+function applyConfirmedCombat(state, combat, confirmedTime) {
+  state.points = combat.points;
+  state.restartAt = combat.restartAt;
+  state.winner = combat.winner;
+  state.results = combat.results;
+  state.effects = state.effects.filter(fx => fx.kind !== 'burst' || fx.born <= confirmedTime);
+  for (const pilot of state.pilots) {
+    const confirmed = combat.players.get(pilot.id);
+    if (!confirmed) continue;
+    pilot.score = confirmed.score;
+    pilot.deaths = confirmed.deaths;
+    // A predicted lethal hit can be overturned by another player's late movement.
+    // Keep one life visible until both death and respawn are confirmed.
+    if (!confirmed.hp) {
+      Object.assign(pilot, confirmed);
+    } else if (!pilot.hp) {
+      // Preserve the actual impact position instead of snapping back in time.
+      pilot.hp = confirmed.hp;
+      pilot.respawn = 0;
+    }
+  }
+  state.pilots.sort((a,b) => b.score-a.score || a.deaths-b.deaths);
+}
+
+function reconcile(s,data) {
+  s.game=createGame(s.rules);
+  // The engine takes ownership of objects passed to restore. Keep a pristine
+  // checkpoint for replies containing only newly arrived peer commands.
+  if (data.checkpoint) {
+    unpackGame(data.checkpoint);
+    s.combat = confirmedCombat(data.checkpoint);
+    s.combatFrame = data.frame;
+    s.revision = data.revision;
+    s.checkpoint = JSON.stringify(data.checkpoint);
+  }
+  s.game.restore(data.checkpoint ?? JSON.parse(s.checkpoint));
+  s.online=data.online;
+  s.peers = (data.peers ?? []).map(([id, frames]) => {
+    if (!Array.isArray(frames)) return [id, frames];
+    const queue = {};
+    for (const row of frames) {
+      const [frame, x, y, angle, fire, ability, abilitySeq, skill, seq] = row;
+      if (row.length === 6) {
+        const held = {x,y,angle,fire:fire===true,scoped:fire===2};
+        for (let i=0; i<row[5]; i++) queue[frame+i] = held;
+        continue;
+      }
+      queue[frame] = {x, y, angle, fire:fire===true, scoped:fire===2, ability, abilitySeq, skill, seq};
+    }
+    return [id, queue];
+  });
+  s.frame=data.frame;
+  s.poses ??= [];
+  if (s.online < 2) s.poses.length = 0;
+  recordPoses(s);
+  s.history=s.history.filter(c=>c.frame>data.frame);
+  for (const command of s.history) advance(s,command);
+  s.lastOK=performance.now();
+}
+
+function displayEliminations(s, state) {
+  const bursts = s.bursts ??= new Map();
+  const effects = [];
+  for (const fx of state.effects) {
+    if (fx.kind !== 'burst') {
+      effects.push(fx);
+      continue;
+    }
+    // Use local playback time so network travel doesn't skip the initial flash.
+    if (!bursts.has(fx.id)) bursts.set(fx.id, {...fx, born: state.now});
+  }
+  for (const [id,fx] of bursts) {
+    if (state.now - fx.born >= fx.life) bursts.delete(id);
+    else effects.push(fx);
+  }
+  state.effects = effects;
+}
+
+function displayState(s) {
+  const state = s.game.state(timeAt(s.frame), s.online);
+  const local = state.pilots.find(p => p.id === account.id);
+  const verified = s.combat.players.get(account.id);
+  const awaitingKill = local && verified && (local.score > verified.score || local.deaths > verified.deaths);
+  if (awaitingKill && !s.awaitingKill) {
+    s.urgent = true;
+    s.killDeadline = performance.now() + 260;
+  }
+  s.awaitingKill = awaitingKill;
+  applyConfirmedCombat(state, s.combat, timeAt(s.combatFrame));
+  displayEliminations(s,state);
+  s.aimTargets = state.pilots;
+  const previous = s.visual;
+  state.tickStart = s.base + s.frame * 1000 / 30;
+  s.visual = state;
+  if (s.online < 2 || !previous || previous.round !== state.round || state.restartAt) return state;
+  const elapsed = (state.now - previous.now) / 1000;
+  if (elapsed <= 0 || elapsed > .15) return state;
+
+  // Play back a short history so late turns can replace guessed positions.
+  // Only the drawn pose is buffered. Hits and controls use the current tick.
+  const targetDelay = Math.max(0.6, Math.min(2.5, (s.rtt ?? 100) / 75));
+  const adjustment = elapsed * 3;
+  s.bufferTicks += Math.max(-adjustment, Math.min(adjustment, targetDelay - s.bufferTicks));
+  const cursor = s.frame - s.bufferTicks;
+  const frame = Math.floor(cursor);
+  const next = s.poses[(frame + 1) % poseSlots];
+  const sample = s.poses[frame % poseSlots];
+  const latest = s.poses[s.frame % poseSlots];
+  if (latest?.frame !== s.frame) return state;
+  state.pilots = state.pilots.map(p => latest.players.has(p.id) ? {...p} : p);
+  for (const p of state.pilots) {
+    const current = latest.players.get(p.id);
+    if (!current) continue;
+    const prior = previous.pilots.find(v => v.id === p.id);
+    if (!prior?.hp || prior.deaths !== p.deaths || prior.fighter !== p.fighter) continue;
+    const past = sample?.frame === frame ? sample.players.get(p.id) : null;
+    const sameLife = past && past.round === state.round && past.deaths === p.deaths &&
+      past.fighter === p.fighter;
+    // Never trail a teleport or pull a newly spawned player back to the old path.
+    if (sameLife && Math.hypot(current.x - past.x, current.y - past.y) > 75) continue;
+    const after = next?.frame === frame + 1 ? next.players.get(p.id) : null;
+    const goal = sameLife && after && after.deaths === p.deaths && after.round === state.round
+      ? {x:past.x + (after.x - past.x) * (cursor - frame),
+         y:past.y + (after.y - past.y) * (cursor - frame)}
+      : current;
+    const dx = goal.x - prior.x;
+    const dy = goal.y - prior.y;
+    const gap = Math.hypot(dx, dy);
+    if (gap > 170) continue;
+    // Recover from corrections quickly without a visible position snap.
+    const maxTravel = current.speed * elapsed * 1.15 + gap * (1 - Math.exp(-elapsed * 8));
+    const fraction = gap > maxTravel ? maxTravel / gap : 1;
+    p.x = prior.x + dx * fraction;
+    p.y = prior.y + dy * fraction;
+    const turn = current.angle - prior.angle;
+    p.angle = prior.angle + Math.atan2(Math.sin(turn), Math.cos(turn)) * (1 - Math.exp(-elapsed / .04));
+  }
+  return state;
+}
+async function connectMatch(fighter) {
+  const start=performance.now();
+  if (!roomInfo) throw new Error('방을 먼저 선택해 주세요.');
+  const { code, mapId, capacity } = roomInfo;
+  const data=await api('join',{fighter,version:2,roomCode:code,nickname:$('player-name').value.trim()});
+  const s={fighter,code,rules:{mode:roomInfo.mode,mapId,capacity,fillTo:capacity},history:[],requests:new Set(),nextSend:0,latestReply:0};
+  reconcile(s,data);
+  // Refine the initial clock offset with subsequent round trips.
+  s.base=s.lastOK-Math.min(400,(s.lastOK-start)/2)-data.wall*1000/30;
+  s.confirmed=data.frame;
+  s.bufferTicks = 2;
+  s.failures = 0;
+  s.recoveryUntil = 0;
+  session=s;
+  receive(displayState(s));
+}
+function packFrame(c) {
+  // Compact attack field: false = idle, true = fire, 2 = Ion scouting.
+  const row = [c.frame, c.x, c.y, c.angle, c.scoped ? 2 : c.fire];
+  if (c.ability || c.skill) row.push(c.ability, c.abilitySeq, c.skill, c.seq);
+  return row;
+}
+
+function needsPromptSend(command, sent) {
+  return !sent || command.ability || command.skill || command.scoped !== sent.scoped || command.fire !== sent.fire ||
+    Math.hypot(command.x - sent.x, command.y - sent.y) > .35;
+}
+
+async function sync(s, resync) {
+  const started = performance.now();
+  s.lastSend = started;
+  s.sent = s.history.at(-1);
+  s.urgent = false;
+  // Keep immediate sends for firing and movement changes. Stagger routine
+  // updates in busy rooms to reduce concurrent database writes.
+  const cadence = s.online === 1 ? 160 : Math.min(100, 65 + 9 * (s.online - 2));
+  s.nextSend = started + (resync ? 180 : cadence);
+  try {
+    const data = await api('input', {
+      version:2, fighter:s.fighter, roomCode:s.code, revision:resync ? undefined : s.revision, compact:true, runs:true, packed:1, resync,
+      frames:s.history.slice(-100).map(packFrame)
+    });
+    if(session!==s||!inMatch||pending)return;
+    if(data.returnToSquad){
+      session=null;
+      snapshot=null;
+      myPilot=null;
+      showMatch(false);
+      bannerKey='';
+      $('battle-banner').hidden=true;
+      $('battle-banner').classList.remove('results');
+      draft={code:s.code,busy:false,seq:0};
+      draftKey='';
+      $('sq-go').hidden=true;
+      lockDraft(true);
+      $('sq-note').textContent='대기실에 연결하고 있어요.';
+      for(const list of squad.querySelectorAll('.sq-list'))list.replaceChildren();
+      squad.showModal();
+      await draftAction('poll');
+      return;
+    }
+    if(started<=s.latestReply||data.frame<s.confirmed)return;
+    if (!data.checkpoint && data.revision !== s.revision) return;
+    if (data.revision < s.revision) return;
+    const interrupted = !connected || started - s.lastOK > 2400 || data.wall - s.frame > 90;
+    if (interrupted && !data.checkpoint) {
+      s.recoveryUntil = performance.now() + 1000;
+      return;
+    }
+    if (interrupted) {
+      // Rebuild the missed interval without repeating held controls or shots.
+      s.history = [];
+      s.poses.length = 0;
+      s.visual = null;
+      clearControls();
+    }
+    const previousCombat = s.combat;
+    const peerKey = JSON.stringify(data.peers ?? []);
+    if (data.checkpoint || peerKey !== s.peerKey) {
+      reconcile(s,data);
+      s.peerKey = peerKey;
+    } else {
+      s.lastOK = performance.now();
+    }
+    s.latestReply = started;
+    s.confirmed = data.frame;
+    s.failures = 0;
+    if (!interrupted && previousCombat !== s.combat &&
+        [...s.combat.players].some(([id,p]) => p.deaths > (previousCombat.players.get(id)?.deaths ?? 0))) {
+      receive(displayState(s));
+    }
+    const rtt = s.lastOK - started;
+    if (interrupted) {
+      s.base = s.lastOK - Math.min(250,rtt/2) - data.wall*1000/30;
+      const target = Math.floor((s.lastOK - s.base) * .03);
+      if (target - s.frame > 90) {
+        s.recoveryUntil = s.lastOK + 1000;
+        return;
+      }
+      while (s.frame < target) {
+        const idle = {frame:s.frame+1, x:0, y:0, angle:myPilot?.angle ?? 0, fire:false};
+        s.history.push(idle);
+        advance(s,idle);
+      }
+      receive(displayState(s));
+      return;
+    }
+    s.rtt = s.rtt === undefined ? rtt : s.rtt * .85 + rtt * .15;
+    const drift = data.wall - (s.lastOK - s.base - rtt / 2) * .03;
+    if (Math.abs(drift) > 20) s.base -= drift * 1000 / 30;
+    else if (rtt < 350) s.base -= Math.max(-2, Math.min(2, drift * 2));
+  } catch (error) {
+    if (started <= s.latestReply || session !== s) return;
+    if ([403,404,409].includes(error.status) && !pending) {
+      session = null;
+      myPilot = null;
+      showMatch(false);
+      setRoom(null);
+      $('lobby-message').textContent = error.message;
+    }
+    s.failures++;
+    const now = performance.now();
+    if (s.failures >= 2 && !resync) s.recoveryUntil = now + 3500;
+    // Keep the first retries quick, then back off during a sustained outage.
+    const retryDelay = s.failures <= 2 ? 100 : s.failures <= 8 ? 180 : 400;
+    s.nextSend = now + retryDelay;
+  }
+}
+function predict() {
+  const s=session;
+  if (!s || !inMatch || pending) return;
+  const now=performance.now();
+  const target=Math.floor((now-s.base)*.03);
+  const stalled = now - s.lastOK > 2400 || target - s.frame > 90;
+  if (stalled) {
+    if (connected) showOnline(false);
+  } else if (target>s.frame) {
+    while (s.frame<target) {
+      const command={...sample(),frame:s.frame+1};
+      if (s.online > 1 && needsPromptSend(command, s.sent)) s.urgent = true;
+      s.history.push(command);
+      advance(s,command);
+    }
+    receive(displayState(s));
+  }
+  // Reserve one extra slot for turns and actions during a slow round trip.
+  const resync = stalled || now < s.recoveryUntil;
+  const checkingKill = s.awaitingKill && now < s.killDeadline;
+  const priority = !resync && !s.failures && (s.urgent || checkingKill) && now - s.lastSend >= 35;
+  const limit = resync ? 1 : priority ? 3 : s.online === 1 ? 1 : 2;
+  if (s.requests.size < limit && (priority || now >= s.nextSend)) {
+    const request = sync(s, resync);
+    s.requests.add(request);
+    request.finally(() => s.requests.delete(request));
+  }
+}
+setInterval(predict, 10);
+
+function resumeMatch() {
+  if (!session || !inMatch || pending || document.hidden) return;
+  session.nextSend = 0;
+  session.recoveryUntil = performance.now() + 1000;
+  predict();
+}
+window.addEventListener('online', resumeMatch);
+document.addEventListener('visibilitychange', resumeMatch);

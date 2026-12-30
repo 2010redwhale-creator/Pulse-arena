@@ -1,0 +1,28 @@
+  function save() {
+    const volleys=[];
+    const savedShots=shots.map(({volley,...shot})=>{
+      if (!volley) return shot;
+      if (!volleys.includes(volley)) volleys.push(volley);
+      return {...shot,group:volleys.indexOf(volley)};
+    });
+    return {
+      players:[...pilots.values()].map(p=>({...p,fighter:p.fighter.id,phaseHits:p.phaseHits?[...p.phaseHits]:null})),
+      seed,tiles,shots:savedShots,volleys:volleys.map(map=>[...map]),effects,next,sequence,roundEnd,restartAt,winner,round,
+    };
+  }
+
+  function restore(saved) {
+    seed=saved.seed ?? seed;
+    for (const p of saved.players) {
+      p.fighter=lookup.get(p.fighter);
+      p.hp = Math.min(p.hp, p.fighter.hp);
+      if (p.phaseHits) p.phaseHits=new Set(p.phaseHits);
+      pilots.set(p.id,p);
+    }
+    saved.tiles.forEach((tile,i)=>Object.assign(tiles[i],tile));
+    const volleys=saved.volleys.map(entries=>new Map(entries));
+    shots=saved.shots.map(({group,...shot})=>({...shot,volley:volleys[group]}));
+    ({effects,next,sequence,roundEnd,restartAt,winner,round}=saved);
+  }
+
+  return {join,leave,input,tick,state,save,restore};

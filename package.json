@@ -1,0 +1,16 @@
+{
+  "name": "pulse-arena-online",
+  "type": "module",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "test": "node --check dist/server/index.js && node --check scripts/deploy.mjs",
+    "cf:deploy": "node scripts/deploy.mjs"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "devDependencies": {
+    "wrangler": "4.177.0"
+  }
+}
